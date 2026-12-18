@@ -1,12 +1,19 @@
 {
   "name": "dsh-c2-bridge",
-  "version": "0.2.1",
+  "version": "0.2.16",
   "description": "本地直连桥：127.0.0.1 的本地 HTTP 接口，把消息送进 DSH 会话并取回回复。",
   "type": "module",
   "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
   "files": [
     "index.js",
-    "README.md"
+    "client.js",
+    "README.md",
+    "cordis.patch.yml"
   ],
   "keywords": [
     "dsh-plugin",
@@ -17,5 +24,13 @@
     "http"
   ],
   "license": "MIT",
-  "peerDependencies": {}
+  "peerDependencies": {},
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
 }

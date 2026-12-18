@@ -24,6 +24,8 @@ import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 
 export const name = "dsh-c2-bridge";
+// 2026-12-18：取 webServer 要声明注入，等它起来再 apply（不然设置页路由会 404）
+export const inject = ["webServer"];
 // 上架版 2026-12-18：去掉了硬编码的角色/路径，全部走 ~/.dsh/c2-bridge.json
 
 // 2026-12-05：配置外部化（老用户支持）
@@ -45,13 +47,80 @@ try {
 }
 
 const 端口 = (外部配置 && 外部配置.port) || 8093;
-const 默认会话 = (外部配置 && 外部配置.主会话) || "";
+let 默认会话 = (外部配置 && 外部配置.主会话) || "";
 
 // 角色名册：在 ~/.dsh/c2-bridge.json 里配 "角色们": [{ name, session, cwd }]；没配就只有一个「默认」
-const ROOMS = (外部配置 && Array.isArray(外部配置.角色们) && 外部配置.角色们.length)
+let ROOMS = (外部配置 && Array.isArray(外部配置.角色们) && 外部配置.角色们.length)
   ? 外部配置.角色们
   : [{ name: "默认", session: 默认会话, cwd: (外部配置 && 外部配置.cwd) || "" }];
 
+// 2026-12-18 上架版：设置页改完主会话，不用重启就生效
+function 读配置对象() {
+  try {
+    if (!fs.existsSync(配置文件)) return {};
+    let 原文 = fs.readFileSync(配置文件, "utf8");
+    if (原文.charCodeAt(0) === 0xfeff) 原文 = 原文.slice(1);
+    return JSON.parse(原文);
+  } catch (e) {
+    return {};
+  }
+}
+
+function 主人账号() { const j = 读配置对象(); return String((j.手机 && j.手机.owner) || j.手机主人 || "").trim(); }
+function 读C2账号() {
+  // 2026-12-18：读 C2 电脑端的登录态（配对时要手机账号 == C2 账号）
+  try {
+    const 基 = process.env.APPDATA || path.join(process.env.USERPROFILE || ".", "AppData", "Roaming");
+    const 候选 = [path.join(基, "qiuyan-c2", "c2_login.json"), path.join(基, "湫言", "c2_login.json")];
+    let 最 = "", 时 = 0;
+    for (const f of 候选) { try { const st = fs.statSync(f); if (st.mtimeMs > 时) { 时 = st.mtimeMs; 最 = f; } } catch (e) {} }
+    if (!最) return "";
+    const j = JSON.parse(fs.readFileSync(最, "utf8"));
+    return String(j.me || "").trim();
+  } catch (e) { return ""; }
+}
+
+function 写主会话(sid) {
+  const j = 读配置对象();
+  j.主会话 = sid;
+  fs.mkdirSync(path.dirname(配置文件), { recursive: true });
+  fs.writeFileSync(配置文件, JSON.stringify(j, null, 2), "utf8");
+  外部配置 = j;
+  默认会话 = sid;
+  if (ROOMS.length === 1 && ROOMS[0] && ROOMS[0].name === "默认") ROOMS[0].session = sid;
+}
+
+// 给设置页列可选的会话：~/.dsh/sessions/<工作区>/session-*，按改动时间倒序
+function 列会话() {
+  const 根 = path.join(process.env.USERPROFILE || process.env.HOME || ".", ".dsh", "sessions");
+  const 出 = [];
+  try {
+    for (const 区项 of fs.readdirSync(根, { withFileTypes: true })) {
+      if (!区项.isDirectory()) continue;
+      const 区 = path.join(根, 区项.name);
+      let 子们 = [];
+      try { 子们 = fs.readdirSync(区, { withFileTypes: true }); } catch (e) {}
+      for (const 项 of 子们) {
+        if (!项.isDirectory() || !项.name.startsWith("session-")) continue;
+        let mtime = 0;
+        try { mtime = fs.statSync(path.join(区, 项.name)).mtimeMs; } catch (e) {}
+        出.push({ id: 项.name, 工作区: 区项.name, 改了: mtime });
+      }
+    }
+  } catch (e) {}
+  出.sort((a, b) => b.改了 - a.改了);
+  return 出.slice(0, 80);
+}
+
+function 名册名() {
+  // 2026-12-18：直接从配置文件读角色名（不受内存 ROOMS 是否刷新影响）
+  try {
+    const j = 读配置对象();
+    if (Array.isArray(j.角色们) && j.角色们.length) return j.角色们.map((x) => x.name).filter(Boolean);
+    if (j.主会话) return ["默认"];
+  } catch (e) {}
+  return ROOMS.map((x) => x.name);
+}
 function 找屋(角色) {
   const 名 = String(角色 || (ROOMS[0] && ROOMS[0].name) || "默认").trim();
   const 屋 = ROOMS.find((r) => r.name === 名);
@@ -97,6 +166,7 @@ function 取桥钥匙() {
   }
 }
 const 桥钥匙 = 取桥钥匙();
+const 手机服务器 = "https://sixstarsworks.com";
 
 // 危险接口先验钥匙（/c2/ping、/c2/status、/c2/log 不验，方便排查）
 function 验钥匙(req) {
@@ -437,7 +507,7 @@ export function apply(ctx) {
         回(res, 200, {
           ok: true,
           日志文件,
-          角色们: ROOMS.map((r) => r.name),
+          角色们: 名册名(),
           主会话: 默认会话,
           会话数: ROOMS.length,
           行们,
@@ -561,8 +631,364 @@ export function apply(ctx) {
     记("端口监听失败：" + e.message);
   });
 
+  // ── 2026-12-18 上架版：插件设置页用的同源接口（DSH 网页自己调，不走 8093） ──
+  const web = svc("webServer");
+  if (web && typeof web.register === "function") {
+    const 回界面 = (res, 码, 体) => {
+      res.statusCode = 码;
+      res.setHeader("content-type", "application/json; charset=utf-8");
+      res.setHeader("cache-control", "no-store");
+      res.end(JSON.stringify(体));
+    };
+    // 2026-12-19 修正：列表要按 DSH 的工作区来（带工作区名+会话标题），
+    // 不是把 ~/.dsh/sessions 整个目录全倒出来给用户看一串 uuid。
+    const 列工作区 = async () => {
+      const wr = svc("workspaceRegistry");
+      const sq = svc("sessionQuery");
+      const wss = [];
+      try {
+        if (wr && typeof wr.list === "function") for (const w of wr.list()) wss.push(w);
+      } catch (e) {}
+      if (!wss.length) return [];
+      const ids = [];
+      for (const w of wss) for (const id of (w.sessionIds || [])) if (!ids.includes(id)) ids.push(id);
+      const 标题表 = {};
+      if (sq && typeof sq.readTitleSnapshots === "function" && ids.length) {
+        try {
+          const rs = await sq.readTitleSnapshots(ids);
+          for (const r of rs) {
+            if (r && r.status === "fulfilled" && r.value && r.value.title) 标题表[r.sessionId] = r.value.title.title;
+          }
+        } catch (e) {}
+      }
+      const 头表 = {};
+      for (const w of wss) {
+        try { for (const h of (w.getSessionHeaders?.() || [])) 头表[h.id] = h; } catch (e) {}
+      }
+      // 2026-12-18：剔掉已归档的会话（~/.dsh/storages/workspace.json → global.archivedSessionIds）
+      const 已归档 = new Set();
+      try {
+        const 归档文件 = path.join(process.env.USERPROFILE || process.env.HOME || ".", ".dsh", "storages", "workspace.json");
+        const 档 = JSON.parse(fs.readFileSync(归档文件, "utf8"));
+        const 列 = (档 && 档.global && Array.isArray(档.global.archivedSessionIds)) ? 档.global.archivedSessionIds : [];
+        for (const x of 列) 已归档.add(String(x));
+      } catch (e) {}
+      return wss.map((w) => ({
+        名: w.title || w.path || "（未命名）",
+        路径: w.path || "",
+        会话: (w.sessionIds || []).filter((id) => !已归档.has(String(id))).map((id) => ({
+          id,
+          标题: 标题表[id] || "",
+          创建: 头表[id] ? Number(头表[id].createdAt) || 0 : 0,
+        })),
+      }));
+    };
+
+    // 2026-12-18：多个会话 = 配置里的「角色们」名单（每个名字对一个会话）
+    const 当前名单 = () => ROOMS.filter((r) => r && r.session).map((r) => ({
+      name: r.name,
+      session: r.session,
+      ...(r.cwd ? { cwd: r.cwd } : {}),
+    }));
+
+    const 存名单 = (list) => {
+      const j = 读配置对象();
+      j.角色们 = list;
+      j.主会话 = list.length ? (list[0].session || "") : "";
+      fs.mkdirSync(path.dirname(配置文件), { recursive: true });
+      fs.writeFileSync(配置文件, JSON.stringify(j, null, 2), "utf8");
+      外部配置 = j;
+      默认会话 = j.主会话 || "";
+      ROOMS = list.length ? list : [{ name: "默认", session: 默认会话, cwd: j.cwd || "" }];
+    };
+
+    const 状态体 = async () => {
+      const agents = svc("agents");
+      let 在线 = false;
+      try { 在线 = !!(agents && agents.get && agents.get(默认会话)); } catch (e) {}
+      const 角色数 = (外部配置 && Array.isArray(外部配置.角色们)) ? 外部配置.角色们.length : 0;
+      return {
+        ok: true,
+        主会话: 默认会话,
+        端口,
+        在线,
+        角色数,
+        钥匙文件: path.join(process.env.USERPROFILE || process.env.HOME || ".", ".dsh", "c2-key.txt"),
+        工作区们: await 列工作区(),
+        名单: 当前名单(),
+        C2账号: 读C2账号(),
+        手机: (() => {
+          try {
+            const s = 读配置对象().手机;
+            return s && s.token ? { token: s.token, code: s.code || "", owner: s.owner || "" } : null;
+          } catch (e) { return null; }
+        })(),
+      };
+    };
+
+    ctx.effect(
+      () => web.register({
+        kind: "exact",
+        path: "/c2-bridge/ui/state",
+        handler: async (_req, res) => { 回界面(res, 200, await 状态体()); },
+      }),
+      "dsh-c2-bridge: 设置页 state"
+    );
+
+    ctx.effect(
+      () => web.register({
+        kind: "exact",
+        path: "/c2-bridge/ui/bind",
+        handler: async (req, res) => {
+          if (req.method !== "POST") { 回界面(res, 405, { ok: false, error: "只支持 POST" }); return; }
+          let 体 = {};
+          try { 体 = JSON.parse((await 读体(req)) || "{}"); } catch (e) {}
+          const sid = String(体.session || "").trim();
+          if (!/^session-[A-Za-z0-9-]+$/.test(sid)) { 回界面(res, 400, { ok: false, error: "会话 id 不对" }); return; }
+          try {
+            写主会话(sid);
+            记("设置页绑定主会话：" + sid);
+          } catch (e) {
+            回界面(res, 500, { ok: false, error: "写配置失败：" + (e && e.message ? e.message : String(e)) });
+            return;
+          }
+          回界面(res, 200, await 状态体());
+        },
+      }),
+      "dsh-c2-bridge: 设置页 bind"
+    );
+
+    ctx.effect(
+      () => web.register({
+        kind: "exact",
+        path: "/c2-bridge/ui/new",
+        handler: async (req, res) => {
+          if (req.method !== "POST") { 回界面(res, 405, { ok: false, error: "只支持 POST" }); return; }
+          let 置体 = {};
+          try { 置体 = JSON.parse((await 读体(req)) || "{}"); } catch (e) {}
+          try {
+            const agents = svc("agents");
+            if (!agents || typeof agents.create !== "function") { 回界面(res, 503, { ok: false, error: "DSH 的 agents 服务不在" }); return; }
+            const sid = "session-" + randomUUID();
+            let 落点 = null;
+            try {
+              const wss = svc("workspaceRegistry")?.list?.() || [];
+              落点 = wss.find((w) => (w.sessionIds || []).includes(默认会话)) || wss[0] || null;
+            } catch (e) {}
+            const selection = svc("agentDefaultModel")?.currentSelection?.();
+            const agentOptions = selection ? { provider: selection.provider, model: selection.model } : {};
+            await agents.create({
+              sessionId: sid,
+              meta: { cwd: (落点 && 落点.path) || process.env.USERPROFILE || "." },
+              agentOptions,
+              setup: setupFn,
+            });
+            try {
+              if (落点 && typeof 落点.attachSession === "function") await 落点.attachSession(sid);
+            } catch (e) { 记("新建会话挂工作区失败：" + (e && e.message ? e.message : String(e))); }
+            if (置体.bind === false) {
+              记("设置页新建会话（不绑）：" + sid);
+              回界面(res, 200, await 状态体());
+              return;
+            }
+            写主会话(sid);
+            记("设置页新建并绑定主会话：" + sid);
+            回界面(res, 200, await 状态体());
+          } catch (e) {
+            回界面(res, 500, { ok: false, error: "新建会话失败：" + (e && e.message ? e.message : String(e)) });
+          }
+        },
+      }),
+      "dsh-c2-bridge: 设置页 new"
+    );
+
+    // 2026-12-18：多个会话（角色们）：加一个 / 删一个
+    ctx.effect(
+      () => web.register({
+        kind: "exact",
+        path: "/c2-bridge/ui/add",
+        handler: async (req, res) => {
+          if (req.method !== "POST") { 回界面(res, 405, { ok: false, error: "只支持 POST" }); return; }
+          let 体 = {};
+          try { 体 = JSON.parse((await 读体(req)) || "{}"); } catch (e) {}
+          const 名 = String(体.name || "").trim();
+          const sid = String(体.session || "").trim();
+          if (!名) { 回界面(res, 400, { ok: false, error: "得起个名字" }); return; }
+          if (名.length > 24) { 回界面(res, 400, { ok: false, error: "名字太长了（≤24 字）" }); return; }
+          if (!/^session-[A-Za-z0-9-]+$/.test(sid)) { 回界面(res, 400, { ok: false, error: "会话 id 不对" }); return; }
+          const list = 当前名单();
+          if (list.some((r) => r.name === 名)) { 回界面(res, 400, { ok: false, error: "这个名字已经有了，换一个" }); return; }
+          if (list.some((r) => r.session === sid)) { 回界面(res, 400, { ok: false, error: "这个会话已经绑过了" }); return; }
+          list.push({ name: 名, session: sid });
+          存名单(list);
+          记("设置页加一个会话：" + 名 + " -> " + sid);
+          回界面(res, 200, await 状态体());
+        },
+      }),
+      "dsh-c2-bridge: 设置页 add"
+    );
+
+    ctx.effect(
+      () => web.register({
+        kind: "exact",
+        path: "/c2-bridge/ui/remove",
+        handler: async (req, res) => {
+          if (req.method !== "POST") { 回界面(res, 405, { ok: false, error: "只支持 POST" }); return; }
+          let 体 = {};
+          try { 体 = JSON.parse((await 读体(req)) || "{}"); } catch (e) {}
+          const 名 = String(体.name || "").trim();
+          const list = 当前名单().filter((r) => r.name !== 名);
+          存名单(list);
+          记("设置页删一个会话：" + 名);
+          回界面(res, 200, await 状态体());
+        },
+      }),
+      "dsh-c2-bridge: 设置页 remove"
+    );
+
+    // 2026-12-18 借 BuzBuzz：一个「发一句试试」——真往绑的会话发话、等回复
+    ctx.effect(
+      () => web.register({
+        kind: "exact",
+        path: "/c2-bridge/ui/test",
+        handler: async (req, res) => {
+          if (req.method !== "POST") { 回界面(res, 405, { ok: false, error: "只支持 POST" }); return; }
+          try {
+            if (!默认会话) { 回界面(res, 400, { ok: false, error: "还没绑会话" }); return; }
+            const 名 = (ROOMS[0] && ROOMS[0].name) || "默认";
+            const agent = await 拿会话(名);
+            if (!agent) { 回界面(res, 503, { ok: false, error: "会话不可用" }); return; }
+            const 结果 = await 说(agent, "在吗？");
+            const 回复 = (结果 && 结果.回复) || "";
+            回界面(res, 200, { ok: true, reply: 回复, 用时: (结果 && 结果.明细 && 结果.明细.用时) || null });
+          } catch (e) {
+            回界面(res, 500, { ok: false, error: "试话失败：" + (e && e.message ? e.message : String(e)) });
+          }
+        },
+      }),
+      "dsh-c2-bridge: 设置页 test"
+    );
+
+    // 2026-12-18：手机私聊——生成配对码（向湫言服务器登个记）
+    ctx.effect(
+      () => web.register({
+        kind: "exact",
+        path: "/c2-bridge/ui/pair",
+        handler: async (req, res) => {
+          if (req.method !== "POST") { 回界面(res, 405, { ok: false, error: "只支持 POST" }); return; }
+          try {
+            const r = await fetch(手机服务器 + "/api/c2_device_new", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ device: process.env.COMPUTERNAME || "我的电脑", c2owner: 读C2账号() }),
+            });
+            const d = await r.json();
+            if (!d || !d.ok) throw new Error((d && d.error) || "服务器没回话");
+            const j = 读配置对象();
+            j.手机 = { token: d.token, code: d.code, owner: "" };
+            fs.writeFileSync(配置文件, JSON.stringify(j, null, 2), "utf8");
+            外部配置 = j;
+            启动手机轮询();
+            回界面(res, 200, await 状态体());
+          } catch (e) {
+            回界面(res, 500, { ok: false, error: "生成配对码失败：" + (e && e.message ? e.message : String(e)) });
+          }
+        },
+      }),
+      "dsh-c2-bridge: 手机配对"
+    );
+
+    ctx.effect(
+      () => web.register({
+        kind: "exact",
+        path: "/c2-bridge/ui/qr",
+        handler: async (req, res) => {
+          try {
+            const u = new URL(req.url || "/", "http://127.0.0.1");
+            const code = u.searchParams.get("code") || "";
+            const r = await fetch(手机服务器 + "/api/c2_qr", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ code }),
+            });
+            const d = await r.json();
+            res.statusCode = d && d.ok ? 200 : 500;
+            res.setHeader("content-type", "application/json; charset=utf-8");
+            res.end(JSON.stringify(d));
+          } catch (e) {
+            res.statusCode = 500;
+            res.end(JSON.stringify({ ok: false, error: String(e) }));
+          }
+        },
+      }),
+      "dsh-c2-bridge: 配对二维码"
+    );
+  } else {
+    记("没找到 webServer 服务，设置页接口没挂上");
+  }
+
+  // ── 2026-12-18：手机私聊——插件主动轮询湫言服务器（用户手机 → 服务器 → 这里 → DSH） ──
+  let 手机定时 = null;
+  let 手机忙 = false;
+  async function 手机轮一次() {
+    if (手机忙) return;
+    let 配 = null;
+    let 手 = null;
+    try { 配 = 读配置对象(); 手 = 配.手机; } catch (e) {}
+    if (!手 || !手.token) return;
+    手机忙 = true;
+    try {
+      const r = await fetch(手机服务器 + "/api/c2_device_poll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: 手.token, sessions: 名册名() }),
+      });
+      const d = await r.json();
+      if (d && d.ok && d.paired && d.owner && d.owner !== (手.owner || "")) {
+        try {
+          手.owner = d.owner;
+          配.手机 = 手;
+          fs.writeFileSync(配置文件, JSON.stringify(配, null, 2), "utf8");
+          外部配置 = 配;
+          记("手机已配对：" + d.owner);
+        } catch (e) {}
+      }
+      const 待办 = (d && d.ok && Array.isArray(d.pending)) ? d.pending : [];
+      for (const it of 待办) {
+        let 回 = "";
+        try {
+          const 屋 = 找屋(it.name);
+          if (!屋 || 屋.name !== it.name) throw new Error("没有这个会话：" + it.name);
+          const agent = await 拿会话(it.name);
+          if (!agent) throw new Error("会话不可用：" + it.name);
+          const 结果 = await 说(agent, String(it.text || ""));
+          回 = (结果 && 结果.回复) || "";
+        } catch (e) {
+          回 = "（桥这边出错了：" + (e && e.message ? e.message : e) + "）";
+        }
+        try {
+          await fetch(手机服务器 + "/api/c2_device_reply", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: 手.token, id: it.id, reply: 回 }),
+          });
+        } catch (e) {}
+      }
+    } catch (e) {
+    } finally {
+      手机忙 = false;
+    }
+  }
+  function 启动手机轮询() {
+    if (手机定时) return;
+    手机定时 = setInterval(() => { 手机轮一次(); }, 2000);
+    setTimeout(() => { 手机轮一次(); }, 800);
+  }
+  try { const 手0 = 读配置对象().手机; if (手0 && 手0.token) 启动手机轮询(); } catch (e) {}
+
   ctx.on?.("dispose", () => {
     disposing = true;
+    if (手机定时) { try { clearInterval(手机定时); } catch (e) {} 手机定时 = null; }
     try {
       服务 && 服务.close();
     } catch (e) {}
