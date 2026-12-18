@@ -272,7 +272,11 @@ window.__ModuleLoader__.load({
                 h("button", { className: "dshc2-btn", style: 样式.按钮, disabled: busy, onClick: () => 做("重新生成配对码", "/c2-bridge/ui/pair", {}) }, "重新生成配对码")
               )
             : h("button", { className: "dshc2-btn", style: 样式.按钮, disabled: busy, onClick: () => 做("生成配对码", "/c2-bridge/ui/pair", {}) }, "生成配对码")
-        )
+        ),
+        h("p", { style: { ...样式.灰, fontSize: 12, marginTop: 6 } },
+          "手机端用「湫言」，电脑端用「湫言 C2」——",
+          h("a", { href: "https://sixstarsworks.com/官网", target: "_blank", rel: "noreferrer" }, "去官网下载"),
+          "（装好用上面的配对码连这台电脑）")
       );
     }
 

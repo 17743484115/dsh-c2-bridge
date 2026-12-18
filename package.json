@@ -1,6 +1,6 @@
 {
   "name": "dsh-c2-bridge",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "description": "本地直连桥：127.0.0.1 的本地 HTTP 接口，把消息送进 DSH 会话并取回回复。",
   "type": "module",
   "main": "index.js",
